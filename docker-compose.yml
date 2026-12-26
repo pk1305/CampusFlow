@@ -1,0 +1,61 @@
+version: "3.9"
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: campusflow-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-campusflow}
+      POSTGRES_USER: ${POSTGRES_USER:-campusflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-campusflow_dev_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - campusflow_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-campusflow} -d ${POSTGRES_DB:-campusflow}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: campusflow-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: development
+      SECRET_KEY: ${SECRET_KEY:-dev-change-me-in-production-secret-key-campusflow}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-campusflow}:${POSTGRES_PASSWORD:-campusflow_dev_pass}@db:5432/${POSTGRES_DB:-campusflow}
+      FRONTEND_URL: http://localhost:5173
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      STORAGE_BACKEND: local
+      LOCAL_STORAGE_PATH: /app/storage/private_uploads
+      EMAIL_BACKEND: dev_log
+      SEED_DEMO_DATA: "true"
+    ports:
+      - "8000:8000"
+    volumes:
+      - campusflow_uploads:/app/storage/private_uploads
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: campusflow-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      VITE_API_URL: http://localhost:8000/api/v1
+    ports:
+      - "5173:5173"
+
+volumes:
+  campusflow_pgdata:
+  campusflow_uploads:
