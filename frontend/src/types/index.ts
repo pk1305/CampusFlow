@@ -145,7 +145,16 @@ export interface UploadedDoc {
 export interface ApprovalDecision {
   id: string;
   decision: string;
+  workflow_stage_id?: string | null;
+  assigned_user_id?: string | null;
+  assigned_user_name?: string | null;
+  required_role_type?: string | null;
+  decided_by_user_id?: string | null;
   decided_by_name?: string | null;
+  decided_by_role?: string | null;
+  delegation_id?: string | null;
+  is_delegated?: boolean;
+  is_mismatched?: boolean;
   student_visible_remarks?: string | null;
   internal_notes?: string | null;
   created_at: string;
@@ -158,16 +167,20 @@ export interface ApprovalAssignment {
   stage_name: string;
   office_label: string;
   approver_role_type: string;
+  required_role_label?: string | null;
   parallel_group?: string | null;
   assigned_user_id?: string | null;
   assigned_user_name?: string | null;
   delegated_from_name?: string | null;
+  delegation_id?: string | null;
   status: string;
   sla_working_days: number;
   due_at?: string | null;
   activated_at?: string | null;
   decided_at?: string | null;
   student_visible_message?: string | null;
+  can_act?: boolean;
+  can_reassign?: boolean;
   decisions: ApprovalDecision[];
 }
 

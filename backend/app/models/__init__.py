@@ -466,6 +466,9 @@ class ApprovalAssignment(Base, TimestampMixin):
     delegated_from_user_id: Mapped[Optional[str]] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    delegation_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("delegation_records.id", ondelete="SET NULL"), nullable=True
+    )
     status: Mapped[str] = mapped_column(String(30), default="upcoming", nullable=False, index=True)
     # upcoming, pending, in_review, approved, changes_requested, rejected, skipped, escalated, invalidated
     sla_working_days: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
@@ -498,9 +501,19 @@ class ApprovalDecision(Base):
     request_id: Mapped[str] = mapped_column(
         ForeignKey("document_requests.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    workflow_stage_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    assigned_user_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    required_role_type: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     decided_by_user_id: Mapped[str] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
+    decided_by_role: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    delegation_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("delegation_records.id", ondelete="SET NULL"), nullable=True
+    )
+    is_delegated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     decision: Mapped[str] = mapped_column(String(40), nullable=False)
     # approved, rejected, changes_requested, forwarded, reassigned, escalated, invalidated
     student_visible_remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -509,6 +522,7 @@ class ApprovalDecision(Base):
 
     assignment: Mapped["ApprovalAssignment"] = relationship(back_populates="decisions")
     decided_by: Mapped["User"] = relationship(foreign_keys=[decided_by_user_id])
+    assigned_user: Mapped[Optional["User"]] = relationship(foreign_keys=[assigned_user_id])
 
 
 # ---------------------------------------------------------------------------

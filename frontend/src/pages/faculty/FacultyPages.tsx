@@ -141,7 +141,12 @@ export function FacultyDashboard() {
 }
 
 export function ReviewInboxPage() {
-  const [tab, setTab] = useState<"inbox" | "completed_reviews">("inbox");
+  const { user } = useAuth();
+  const isAdmin = Boolean(user?.roles.includes("admin"));
+  const isDeptAuth = Boolean(user?.roles.includes("department_authority"));
+  const monitoringScope = isAdmin ? "all" : isDeptAuth ? "department" : null;
+
+  const [tab, setTab] = useState<"inbox" | "completed_reviews" | "department" | "all">("inbox");
   const [search, setSearch] = useState("");
   const [priority, setPriority] = useState("");
   const [docTypeId, setDocTypeId] = useState("");
@@ -162,22 +167,33 @@ export function ReviewInboxPage() {
     },
   });
 
+  const tabs: Array<{ key: "inbox" | "completed_reviews" | "department" | "all"; label: string }> = [
+    { key: "inbox", label: "My pending" },
+    { key: "completed_reviews", label: "Completed" },
+    ...(monitoringScope
+      ? [{ key: monitoringScope as "department" | "all", label: isAdmin ? "All (monitor)" : "Dept (monitor)" }]
+      : []),
+  ];
+
   return (
     <AppShell>
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <h1 className="font-serif text-3xl font-medium text-charcoal">Review inbox</h1>
-          <p className="mt-1 text-sm text-inkMuted">Inspect supporting documents, add notes, and record decisions.</p>
+          <p className="mt-1 text-sm text-inkMuted">
+            {tab === "inbox"
+              ? "Requests currently assigned to you (or delegated to you) for approval."
+              : tab === "completed_reviews"
+                ? "Applications where you have recorded a previous decision."
+                : "Read-only monitoring across authorized requests. You can only approve stages assigned to you."}
+          </p>
         </div>
         <div className="flex rounded-xl border border-sage-700/10 bg-white/70 p-1">
-          {[
-            { key: "inbox", label: "Pending" },
-            { key: "completed_reviews", label: "My decisions" },
-          ].map((t) => (
+          {tabs.map((t) => (
             <button
               key={t.key}
-              onClick={() => setTab(t.key as "inbox" | "completed_reviews")}
-              className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors ${
+              onClick={() => setTab(t.key)}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 tab === t.key ? "bg-sage-700 text-white" : "text-inkMuted hover:text-charcoal"
               }`}
             >
@@ -447,29 +463,54 @@ export function ApplicationReviewPage() {
                 </p>
               )}
 
-              <div className="mt-5 grid grid-cols-2 gap-2.5">
-                <button onClick={() => setAction("approve")} className="btn-primary col-span-2 py-2.5">
-                  <CheckCircle2 className="h-4 w-4" /> Approve
-                </button>
-                <button
-                  onClick={() => setAction("request_changes")}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sand-300 bg-sand-50 px-3 py-2.5 text-xs font-medium text-sand-700 hover:bg-sand-100"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" /> Request changes
-                </button>
-                <button
-                  onClick={() => setAction("reject")}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-roseMuted-100 bg-roseMuted-50 px-3 py-2.5 text-xs font-medium text-roseMuted-700 hover:bg-roseMuted-100"
-                >
-                  <XCircle className="h-3.5 w-3.5" /> Reject
-                </button>
-                <button
-                  onClick={() => setAction("forward")}
-                  className="btn-secondary col-span-2 text-xs"
-                >
-                  <Forward className="h-3.5 w-3.5" /> Forward or reassign reviewer
-                </button>
-              </div>
+              {activeAssignment.can_act ? (
+                <div className="mt-5 grid grid-cols-2 gap-2.5">
+                  <button onClick={() => setAction("approve")} className="btn-primary col-span-2 py-2.5">
+                    <CheckCircle2 className="h-4 w-4" /> Approve
+                  </button>
+                  <button
+                    onClick={() => setAction("request_changes")}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sand-300 bg-sand-50 px-3 py-2.5 text-xs font-medium text-sand-700 hover:bg-sand-100"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" /> Request changes
+                  </button>
+                  <button
+                    onClick={() => setAction("reject")}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-roseMuted-100 bg-roseMuted-50 px-3 py-2.5 text-xs font-medium text-roseMuted-700 hover:bg-roseMuted-100"
+                  >
+                    <XCircle className="h-3.5 w-3.5" /> Reject
+                  </button>
+                  {activeAssignment.can_reassign && (
+                    <button
+                      onClick={() => setAction("forward")}
+                      className="btn-secondary col-span-2 text-xs"
+                    >
+                      <Forward className="h-3.5 w-3.5" /> Forward or reassign reviewer
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-5 space-y-3">
+                  <div className="rounded-xl border border-mist-200 bg-mist-50/75 p-3.5 text-xs text-mist-600">
+                    <p className="font-medium text-charcoal">Read-only monitoring view</p>
+                    <p className="mt-1">
+                      This stage is currently assigned to{" "}
+                      <span className="font-medium text-charcoal">
+                        {activeAssignment.assigned_user_name || activeAssignment.office_label}
+                      </span>
+                      . Only the assigned approver or their authorized delegate can record a decision.
+                    </p>
+                  </div>
+                  {activeAssignment.can_reassign && (
+                    <button
+                      onClick={() => setAction("forward")}
+                      className="btn-secondary w-full text-xs"
+                    >
+                      <Forward className="h-3.5 w-3.5" /> Reassign escalated stage
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

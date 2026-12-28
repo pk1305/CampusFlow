@@ -680,8 +680,12 @@ def seed_database(db: Session) -> None:
         )
         db.add(a)
         db.flush()
+        verified_role = {"academic_advisor": "Academic Advisor", "department_office": "Department Office", "admin_office": "Administrative Officer"}.get(rtype, office)
         db.add(ApprovalDecision(
-            assignment_id=a.id, request_id=r_bona.id, decided_by_user_id=assignee.id,
+            assignment_id=a.id, request_id=r_bona.id,
+            assigned_user_id=assignee.id, required_role_type=rtype,
+            decided_by_user_id=assignee.id, decided_by_role=verified_role,
+            is_delegated=False,
             decision="approved", student_visible_remarks=msg,
             internal_notes="Verified against semester 6 enrollment ledger.",
         ))
@@ -743,8 +747,12 @@ def seed_database(db: Session) -> None:
         db.add(a)
         db.flush()
         if st == "approved":
+            verified_role = {"academic_advisor": "Academic Advisor", "internship_coordinator": "Internship Coordinator", "hod": "Head of Department", "admin_office": "Administrative Officer"}.get(rtype, office)
             db.add(ApprovalDecision(
-                assignment_id=a.id, request_id=r_noc.id, decided_by_user_id=assignee.id,
+                assignment_id=a.id, request_id=r_noc.id,
+                assigned_user_id=assignee.id, required_role_type=rtype,
+                decided_by_user_id=assignee.id, decided_by_role=verified_role,
+                is_delegated=False,
                 decision="approved", student_visible_remarks=msg,
                 internal_notes="GPA meets department threshold for summer internship.",
             ))
@@ -775,7 +783,10 @@ def seed_database(db: Session) -> None:
     db.add(a_od1)
     db.flush()
     db.add(ApprovalDecision(
-        assignment_id=a_od1.id, request_id=r_od.id, decided_by_user_id=advisor_cse.id,
+        assignment_id=a_od1.id, request_id=r_od.id,
+        assigned_user_id=advisor_cse.id, required_role_type="academic_advisor",
+        decided_by_user_id=advisor_cse.id, decided_by_role="Academic Advisor",
+        is_delegated=False,
         decision="changes_requested", student_visible_remarks=r_od.correction_notes,
         internal_notes="Poster acceptance looks great — just need affected course codes.",
     ))

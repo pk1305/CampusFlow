@@ -323,7 +323,7 @@ export function RequestDetailsPage() {
               <ApprovalTimeline
                 assignments={req.approval_assignments}
                 submittedAt={req.submitted_at}
-                showReviewerNames={false}
+                showReviewerNames
                 showInternalNotes={false}
               />
             )}

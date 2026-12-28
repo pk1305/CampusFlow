@@ -311,6 +311,104 @@ def get_active_workflow_version(db: Session, document_type_id: str) -> WorkflowV
     return version
 
 
+# Human-readable labels for verified institutional role types
+ROLE_TYPE_LABELS: dict[str, str] = {
+    "academic_advisor": "Academic Advisor",
+    "subject_faculty": "Subject Faculty",
+    "internship_coordinator": "Internship Coordinator",
+    "department_coordinator": "Department Coordinator",
+    "hod": "Head of Department",
+    "department_office": "Department Office",
+    "examination_office": "Examination Office",
+    "hostel_warden": "Hostel Warden",
+    "admin_office": "Administrative Officer",
+    "specific_user": "Designated Reviewer",
+}
+
+
+def get_required_role_label(role_type: Optional[str]) -> str:
+    if not role_type:
+        return "Reviewer"
+    return ROLE_TYPE_LABELS.get(role_type, role_type.replace("_", " ").title())
+
+
+def get_verified_role_label(user: User, preferred_role_type: Optional[str] = None) -> str:
+    """Derive the actor's actual verified institutional role from DB role/profile records.
+
+    NEVER derives the actor's role blindly from the workflow stage's office_label.
+    """
+    roles = set(user.role_codes)
+    responsibilities = set(user.faculty_profile.responsibilities or []) if user.faculty_profile else set()
+
+    # If the user actually holds the required institutional responsibility, display that specific verified role
+    if preferred_role_type and preferred_role_type in responsibilities:
+        return ROLE_TYPE_LABELS.get(preferred_role_type, preferred_role_type.replace("_", " ").title())
+
+    # Otherwise derive strictly from their verified account roles and profile responsibilities
+    if "admin" in roles:
+        return "Administrative Officer"
+    if "department_authority" in roles or "hod" in responsibilities:
+        return "Head of Department"
+    for key in (
+        "academic_advisor",
+        "department_office",
+        "internship_coordinator",
+        "department_coordinator",
+        "examination_office",
+        "hostel_warden",
+        "subject_faculty",
+    ):
+        if key in responsibilities:
+            return ROLE_TYPE_LABELS[key]
+    if "faculty" in roles:
+        return "Faculty Member"
+    if "student" in roles:
+        return "Student"
+    return "User"
+
+
+def get_valid_delegation_for_actor(
+    db: Session,
+    actor_id: str,
+    assignment: ApprovalAssignment,
+    request: DocumentRequest,
+    on_date: Optional[date] = None,
+) -> Optional[DelegationRecord]:
+    """Return an active DelegationRecord if actor_id is legitimately delegated for assignment.assigned_user_id."""
+    if not assignment.assigned_user_id:
+        return None
+    today = on_date or utcnow().date()
+    records = (
+        db.execute(
+            select(DelegationRecord).where(
+                DelegationRecord.unavailable_user_id == assignment.assigned_user_id,
+                DelegationRecord.alternate_user_id == actor_id,
+                DelegationRecord.is_active.is_(True),
+                DelegationRecord.start_date <= today,
+                DelegationRecord.end_date >= today,
+            )
+            .order_by(DelegationRecord.created_at.desc())
+        )
+        .scalars()
+        .all()
+    )
+    for rec in records:
+        doc_ids = rec.applicable_document_type_ids or []
+        if not doc_ids or request.document_type_id in doc_ids:
+            if rec.delegation_permissions in ("approve_and_review", "approve", "full"):
+                return rec
+    return None
+
+
+def _is_assignment_active_for_action(assignment: ApprovalAssignment, request: DocumentRequest) -> bool:
+    if assignment.status not in ("pending", "in_review", "escalated"):
+        return False
+    # Verify this stage is part of the currently active stage order (not a future/completed stage)
+    if request.current_stage_order is not None and assignment.stage_order != request.current_stage_order:
+        return False
+    return True
+
+
 def activate_assignment_with_delegation(
     db: Session,
     assignment: ApprovalAssignment,
@@ -372,6 +470,7 @@ def activate_assignment_with_delegation(
         if alt_user and alt_user.is_active:
             assignment.delegated_from_user_id = primary_user.id
             assignment.assigned_user_id = alt_user.id
+            assignment.delegation_id = delegation.id
             assignment.status = "pending"
             assignment.student_visible_message = (
                 f"Your request has been forwarded to an alternate approver ({alt_user.full_name}) for {assignment.office_label}."
@@ -629,16 +728,55 @@ def submit_request(db: Session, request: DocumentRequest, student: User) -> Docu
     return request
 
 
-def user_can_act_on_assignment(user: User, assignment: ApprovalAssignment, request: DocumentRequest) -> bool:
+def user_can_act_on_assignment(
+    user: User,
+    assignment: ApprovalAssignment,
+    request: DocumentRequest,
+    db: Optional[Session] = None,
+) -> tuple[bool, Optional[DelegationRecord]]:
+    """Strict authorization: ONLY the assigned approver or a legitimately authorized delegate may decide.
+
+    Admins and department authorities do NOT get automatic bypass to approve another user's stage.
+    Returns (allowed, active_delegation_if_used).
+    """
     roles = set(user.role_codes)
-    if "admin" in roles:
+    if not (roles & {"faculty", "department_authority", "admin"}):
+        return False, None
+
+    if not user.is_active:
+        return False, None
+
+    if not _is_assignment_active_for_action(assignment, request):
+        return False, None
+
+    if assignment.assigned_user_id and assignment.assigned_user_id == user.id:
+        return True, None
+
+    if db is not None:
+        delegation = get_valid_delegation_for_actor(db, user.id, assignment, request)
+        if delegation:
+            return True, delegation
+
+    return False, None
+
+
+def user_can_reassign_assignment(
+    user: User,
+    assignment: ApprovalAssignment,
+    request: DocumentRequest,
+    db: Optional[Session] = None,
+) -> bool:
+    """Allow reassignment by the assigned approver/delegate, OR by dept authority/admin ONLY when escalated."""
+    can_act, _ = user_can_act_on_assignment(user, assignment, request, db=db)
+    if can_act:
         return True
-    if assignment.assigned_user_id == user.id:
-        return True
-    if "department_authority" in roles:
-        prof = user.faculty_profile
-        if prof and prof.department_id == request.department_id:
+    if assignment.status == "escalated":
+        roles = set(user.role_codes)
+        if "admin" in roles:
             return True
+        if "department_authority" in roles and user.faculty_profile:
+            if user.faculty_profile.department_id == request.department_id:
+                return True
     return False
 
 
@@ -672,23 +810,38 @@ def process_approval_decision(
             detail="This review stage has already been finalized.",
         )
 
-    if assignment.status not in ("pending", "in_review", "escalated"):
+    if not _is_assignment_active_for_action(assignment, request):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This review stage is not currently active for action.",
         )
 
-    if not user_can_act_on_assignment(actor, assignment, request):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You are not authorized to act on this approval stage.",
-        )
+    # Snapshot original assigned user ID before any reassignment mutates it
+    original_assigned_user_id = assignment.assigned_user_id
+    used_delegation: Optional[DelegationRecord] = None
+    if decision == "forward":
+        if not user_can_reassign_assignment(actor, assignment, request, db=db):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not authorized to reassign this approval stage.",
+            )
+    else:
+        allowed, used_delegation = user_can_act_on_assignment(actor, assignment, request, db=db)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You are not the assigned approver or an authorized delegate for this stage.",
+            )
 
     if decision in ("reject", "request_changes") and not (student_visible_remarks or "").strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please provide a clear reason so the student knows how to proceed.",
         )
+
+    is_delegated_action = bool(used_delegation is not None or assignment.delegation_id is not None)
+    active_delegation_id = used_delegation.id if used_delegation else assignment.delegation_id
+    verified_actor_role = get_verified_role_label(actor, assignment.approver_role_type)
 
     now = utcnow()
     request.version += 1
@@ -714,7 +867,13 @@ def process_approval_decision(
             ApprovalDecision(
                 assignment_id=assignment.id,
                 request_id=request.id,
+                workflow_stage_id=assignment.workflow_stage_id,
+                assigned_user_id=original_assigned_user_id,
+                required_role_type=assignment.approver_role_type,
                 decided_by_user_id=actor.id,
+                decided_by_role=verified_actor_role,
+                delegation_id=active_delegation_id,
+                is_delegated=True,
                 decision="reassigned",
                 student_visible_remarks=assignment.student_visible_message,
                 internal_notes=internal_notes,
@@ -760,15 +919,25 @@ def process_approval_decision(
     if decision == "approve":
         assignment.status = "approved"
         assignment.decided_at = now
-        assignment.student_visible_message = (
-            student_visible_remarks
-            or f"Approved by {actor.full_name} ({assignment.office_label})."
+        if used_delegation is not None:
+            assignment.delegation_id = used_delegation.id
+        default_msg = (
+            f"Approved by {actor.full_name} ({verified_actor_role}) under authorized delegation."
+            if is_delegated_action
+            else f"Approved by {actor.full_name} ({verified_actor_role})."
         )
+        assignment.student_visible_message = (student_visible_remarks or "").strip() or default_msg
         db.add(
             ApprovalDecision(
                 assignment_id=assignment.id,
                 request_id=request.id,
+                workflow_stage_id=assignment.workflow_stage_id,
+                assigned_user_id=original_assigned_user_id,
+                required_role_type=assignment.approver_role_type,
                 decided_by_user_id=actor.id,
+                decided_by_role=verified_actor_role,
+                delegation_id=active_delegation_id,
+                is_delegated=is_delegated_action,
                 decision="approved",
                 student_visible_remarks=assignment.student_visible_message,
                 internal_notes=internal_notes,
@@ -850,6 +1019,8 @@ def process_approval_decision(
         validate_transition(request.status, "awaiting_student_action")
         assignment.status = "changes_requested"
         assignment.decided_at = now
+        if used_delegation is not None:
+            assignment.delegation_id = used_delegation.id
         assignment.student_visible_message = student_visible_remarks
         request.status = "awaiting_student_action"
         request.correction_notes = student_visible_remarks
@@ -859,7 +1030,13 @@ def process_approval_decision(
             ApprovalDecision(
                 assignment_id=assignment.id,
                 request_id=request.id,
+                workflow_stage_id=assignment.workflow_stage_id,
+                assigned_user_id=original_assigned_user_id,
+                required_role_type=assignment.approver_role_type,
                 decided_by_user_id=actor.id,
+                decided_by_role=verified_actor_role,
+                delegation_id=active_delegation_id,
+                is_delegated=is_delegated_action,
                 decision="changes_requested",
                 student_visible_remarks=student_visible_remarks,
                 internal_notes=internal_notes,
@@ -888,6 +1065,8 @@ def process_approval_decision(
         validate_transition(request.status, "rejected")
         assignment.status = "rejected"
         assignment.decided_at = now
+        if used_delegation is not None:
+            assignment.delegation_id = used_delegation.id
         assignment.student_visible_message = student_visible_remarks
         request.status = "rejected"
         request.rejection_reason = student_visible_remarks
@@ -896,7 +1075,13 @@ def process_approval_decision(
             ApprovalDecision(
                 assignment_id=assignment.id,
                 request_id=request.id,
+                workflow_stage_id=assignment.workflow_stage_id,
+                assigned_user_id=original_assigned_user_id,
+                required_role_type=assignment.approver_role_type,
                 decided_by_user_id=actor.id,
+                decided_by_role=verified_actor_role,
+                delegation_id=active_delegation_id,
+                is_delegated=is_delegated_action,
                 decision="rejected",
                 student_visible_remarks=student_visible_remarks,
                 internal_notes=internal_notes,

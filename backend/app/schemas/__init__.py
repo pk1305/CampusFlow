@@ -271,7 +271,16 @@ class UploadedDocOut(OrmBase):
 class ApprovalDecisionOut(OrmBase):
     id: str
     decision: str
+    workflow_stage_id: Optional[str] = None
+    assigned_user_id: Optional[str] = None
+    assigned_user_name: Optional[str] = None
+    required_role_type: Optional[str] = None
+    decided_by_user_id: Optional[str] = None
     decided_by_name: Optional[str] = None
+    decided_by_role: Optional[str] = None
+    delegation_id: Optional[str] = None
+    is_delegated: bool = False
+    is_mismatched: bool = False
     student_visible_remarks: Optional[str] = None
     internal_notes: Optional[str] = None  # Omitted for students
     created_at: datetime
@@ -284,16 +293,20 @@ class ApprovalAssignmentOut(OrmBase):
     stage_name: str
     office_label: str
     approver_role_type: str
+    required_role_label: Optional[str] = None
     parallel_group: Optional[str] = None
     assigned_user_id: Optional[str] = None
     assigned_user_name: Optional[str] = None
     delegated_from_name: Optional[str] = None
+    delegation_id: Optional[str] = None
     status: str
     sla_working_days: int
     due_at: Optional[datetime] = None
     activated_at: Optional[datetime] = None
     decided_at: Optional[datetime] = None
     student_visible_message: Optional[str] = None
+    can_act: bool = False
+    can_reassign: bool = False
     decisions: list[ApprovalDecisionOut] = []
 
 

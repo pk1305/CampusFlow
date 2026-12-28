@@ -141,6 +141,10 @@ def register_student(payload: RegisterStudentIn, db: Session = Depends(get_db)):
     db.flush()
 
     db.add(UserRole(user_id=user.id, role_id=student_role.id))
+    # Resolve a dedicated active academic advisor for this department rather than defaulting to the HOD
+    from app.services.workflow_engine import _find_faculty_with_responsibility
+    advisor = _find_faculty_with_responsibility(db, "academic_advisor", dept.id)
+    default_advisor_id = advisor.id if advisor else dept.hod_user_id
     db.add(
         StudentProfile(
             user_id=user.id,
@@ -150,7 +154,7 @@ def register_student(payload: RegisterStudentIn, db: Session = Depends(get_db)):
             year=payload.year,
             semester=payload.semester,
             section=payload.section,
-            academic_advisor_id=dept.hod_user_id,
+            academic_advisor_id=default_advisor_id,
         )
     )
     record_audit(

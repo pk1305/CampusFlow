@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { api, setStoredToken } from "../services/api";
 import type { User } from "../types";
 
@@ -13,6 +14,7 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const queryClient = useQueryClient();
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -23,16 +25,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       setUser(null);
       setStoredToken(null);
+      queryClient.clear();
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [queryClient]);
 
   useEffect(() => {
     refreshUser();
   }, [refreshUser]);
 
   const login = async (email: string, password: string): Promise<User> => {
+    queryClient.clear();
     const res = await api.post<{ access_token: string; user: User }>("/auth/login", {
       email,
       password,
@@ -50,6 +54,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     setStoredToken(null);
     setUser(null);
+    queryClient.clear();
   };
 
   return (

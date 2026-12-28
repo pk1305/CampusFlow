@@ -308,3 +308,180 @@ def test_admin_dynamic_service_and_escalation_sweep_idempotent(client: TestClien
     s2 = client.post("/api/v1/admin/run-escalation-sweep", headers=admin_hdr)
     assert s2.status_code == 200
     assert s2.json()["escalations_created"] == 0
+
+
+def test_strict_approval_authorization_and_inbox_isolation(client: TestClient):
+    """Mandatory Tests 1-8 covering Bonafide & global workflow authorization."""
+    pooja_hdr = _login(client, "pooja.sharma@alderwood.edu")
+    advisor_hdr = _login(client, "meera.nair@alderwood.edu")  # Pooja's academic advisor
+    hod_hdr = _login(client, "hod.cse@alderwood.edu")         # Dr. Kavita Rao (HOD)
+    coord_hdr = _login(client, "arjun.menon@alderwood.edu")   # Dr. Arjun Menon (Dept Office)
+    admin_hdr = _login(client, "admin@alderwood.edu")         # Priya Kapoor (Admin Officer)
+    aarav_hdr = _login(client, "aarav.mehta@alderwood.edu")   # Unauthorized student
+
+    bona_type = [d for d in client.get("/api/v1/document-types").json() if d["code"] == "bonafide"][0]
+
+    # Create & submit a fresh bonafide request (with Dr. Kavita Rao specifically tested via a student assigned to her)
+    created = client.post(
+        "/api/v1/requests",
+        headers=pooja_hdr,
+        json={
+            "document_type_id": bona_type["id"],
+            "purpose_summary": "Strict authorization verification",
+            "field_values": {"purpose": "External exam registration", "addressed_to": "Exam Board"},
+        },
+    )
+    assert created.status_code == 201, created.text
+    req_id = created.json()["id"]
+    valid_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF"
+    up = client.post(
+        f"/api/v1/requests/{req_id}/documents",
+        headers=pooja_hdr,
+        data={"doc_key": "student_id"},
+        files={"file": ("id.pdf", valid_pdf, "application/pdf")},
+    )
+    assert up.status_code == 201
+    sub = client.post(f"/api/v1/requests/{req_id}/submit", headers=pooja_hdr)
+    assert sub.status_code == 200
+    s_data = sub.json()
+    stage1, stage2, stage3 = s_data["approval_assignments"]
+
+    # Inbox visibility check: ONLY stage 1 assignee (Dr. Meera Nair) sees it in pending inbox
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=advisor_hdr).json())
+    assert not any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=coord_hdr).json())
+    assert not any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=admin_hdr).json())
+    assert not any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=hod_hdr).json())
+    # Monitoring view STILL works read-only for admin & HOD
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=all", headers=admin_hdr).json())
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=department", headers=hod_hdr).json())
+    admin_mon = client.get(f"/api/v1/requests/{req_id}", headers=admin_hdr).json()
+    assert admin_mon["approval_assignments"][0]["can_act"] is False
+
+    # Test 1: Priya Kapoor (Admin) attempts to approve Academic Advisor stage -> 403 Forbidden
+    r_admin_try = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage1['id']}/decide",
+        headers=admin_hdr,
+        json={"decision": "approve", "expected_version": s_data["version"]},
+    )
+    assert r_admin_try.status_code == 403, r_admin_try.text
+
+    # HOD also cannot bypass and approve Academic Advisor stage -> 403 Forbidden
+    r_hod_try = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage1['id']}/decide",
+        headers=hod_hdr,
+        json={"decision": "approve", "expected_version": s_data["version"]},
+    )
+    assert r_hod_try.status_code == 403, r_hod_try.text
+
+    # Test 7: Unauthorized student directly calls approval API -> 403 Forbidden
+    r_student_try = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage1['id']}/decide",
+        headers=aarav_hdr,
+        json={"decision": "approve"},
+    )
+    assert r_student_try.status_code == 403
+
+    # Future stage cannot be approved even by its own assignee -> 409 Conflict
+    r_future = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage2['id']}/decide",
+        headers=coord_hdr,
+        json={"decision": "approve"},
+    )
+    assert r_future.status_code == 409
+
+    # Test 2: Assigned Academic Advisor approves stage 1 -> Success
+    r_s1 = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage1['id']}/decide",
+        headers=advisor_hdr,
+        json={"decision": "approve", "expected_version": s_data["version"]},
+    )
+    assert r_s1.status_code == 200, r_s1.text
+    # Removed from advisor pending inbox, added to advisor completed, appears in Arjun's pending inbox
+    assert not any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=advisor_hdr).json())
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=completed_reviews", headers=advisor_hdr).json())
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=coord_hdr).json())
+    assert not any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=admin_hdr).json())
+
+    # Test 3: Dr. Kavita Rao (HOD) attempts to approve Department Office stage assigned to Dr. Arjun Menon -> 403 Forbidden
+    r_hod_stage2 = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage2['id']}/decide",
+        headers=hod_hdr,
+        json={"decision": "approve", "expected_version": r_s1.json()["version"]},
+    )
+    assert r_hod_stage2.status_code == 403, r_hod_stage2.text
+
+    # Test 4: Dr. Arjun Menon approves his assigned Department Office stage -> Success
+    r_s2 = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage2['id']}/decide",
+        headers=coord_hdr,
+        json={"decision": "approve", "expected_version": r_s1.json()["version"]},
+    )
+    assert r_s2.status_code == 200, r_s2.text
+    assert any(r["id"] == req_id for r in client.get("/api/v1/requests?scope=inbox", headers=admin_hdr).json())
+
+    # Test 5: Priya Kapoor approves now-active Administrative Issuance stage -> Success
+    r_s3 = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage3['id']}/decide",
+        headers=admin_hdr,
+        json={"decision": "approve", "expected_version": r_s2.json()["version"]},
+    )
+    assert r_s3.status_code == 200, r_s3.text
+    assert r_s3.json()["status"] == "approved"
+
+    # Test 6: Repeat approval on already-completed stage -> 409 Conflict
+    r_dup = client.post(
+        f"/api/v1/requests/{req_id}/assignments/{stage3['id']}/decide",
+        headers=admin_hdr,
+        json={"decision": "approve"},
+    )
+    assert r_dup.status_code == 409
+
+    # Test 8: Student tracking page returns accurate separated identities & verified roles
+    track = client.get(f"/api/v1/requests/{req_id}", headers=pooja_hdr).json()
+    stages_out = track["approval_assignments"]
+    assert stages_out[0]["assigned_user_name"] == "Dr. Meera Nair"
+    assert stages_out[0]["decisions"][0]["decided_by_name"] == "Dr. Meera Nair"
+    assert stages_out[0]["decisions"][0]["decided_by_role"] == "Academic Advisor"
+    assert stages_out[0]["decisions"][0]["is_mismatched"] is False
+
+    assert stages_out[1]["assigned_user_name"] == "Dr. Arjun Menon"
+    assert stages_out[1]["decisions"][0]["decided_by_name"] == "Dr. Arjun Menon"
+    assert stages_out[1]["decisions"][0]["decided_by_role"] == "Department Office"
+    assert stages_out[1]["decisions"][0]["is_mismatched"] is False
+
+    assert stages_out[2]["assigned_user_name"] == "Priya Kapoor"
+    assert stages_out[2]["decisions"][0]["decided_by_name"] == "Priya Kapoor"
+    assert stages_out[2]["decisions"][0]["decided_by_role"] == "Administrative Officer"
+    assert stages_out[2]["decisions"][0]["is_mismatched"] is False
+
+    # Global enforcement check: verify Internship NOC also blocks admin bypass!
+    noc_type = [d for d in client.get("/api/v1/document-types").json() if d["code"] == "internship_noc"][0]
+    noc_draft = client.post(
+        "/api/v1/requests",
+        headers=pooja_hdr,
+        json={
+            "document_type_id": noc_type["id"],
+            "purpose_summary": "Global auth check NOC",
+            "field_values": {
+                "organization": "Acme Labs",
+                "role_title": "Intern",
+                "start_date": date.today().isoformat(),
+                "end_date": (date.today() + timedelta(days=30)).isoformat(),
+                "location_mode": "Remote",
+            },
+        },
+    ).json()
+    client.post(
+        f"/api/v1/requests/{noc_draft['id']}/documents",
+        headers=pooja_hdr,
+        data={"doc_key": "offer_letter"},
+        files={"file": ("offer.pdf", valid_pdf, "application/pdf")},
+    )
+    noc_sub = client.post(f"/api/v1/requests/{noc_draft['id']}/submit", headers=pooja_hdr).json()
+    noc_s1 = noc_sub["approval_assignments"][0]
+    assert client.post(
+        f"/api/v1/requests/{noc_draft['id']}/assignments/{noc_s1['id']}/decide",
+        headers=admin_hdr,
+        json={"decision": "approve", "expected_version": noc_sub["version"]},
+    ).status_code == 403
+

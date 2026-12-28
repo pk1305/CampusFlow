@@ -13,6 +13,7 @@ from app.models import (
     ApplicationFieldValue,
     ApprovalAssignment,
     ApprovalDecision,
+    DelegationRecord,
     Department,
     DocumentRequest,
     DocumentType,
@@ -44,10 +45,13 @@ from app.services.workflow_engine import (
     WITHDRAWABLE_STATUSES,
     _find_department_authority,
     generate_reference_number,
+    get_required_role_label,
+    get_verified_role_label,
     process_approval_decision,
     resubmit_after_correction,
     submit_request,
     user_can_act_on_assignment,
+    user_can_reassign_assignment,
     validate_transition,
 )
 
@@ -69,6 +73,7 @@ def _load_request_full(db: Session, request_id: str) -> Optional[DocumentRequest
                 joinedload(DocumentRequest.approval_assignments).joinedload(ApprovalAssignment.assigned_user),
                 joinedload(DocumentRequest.approval_assignments).joinedload(ApprovalAssignment.delegated_from_user),
                 joinedload(DocumentRequest.approval_assignments).joinedload(ApprovalAssignment.decisions).joinedload(ApprovalDecision.decided_by),
+                joinedload(DocumentRequest.approval_assignments).joinedload(ApprovalAssignment.decisions).joinedload(ApprovalDecision.assigned_user),
                 joinedload(DocumentRequest.issued_document),
                 joinedload(DocumentRequest.escalations).joinedload(EscalationRecord.assigned_to),
                 joinedload(DocumentRequest.escalations).joinedload(EscalationRecord.raised_by),
@@ -139,7 +144,7 @@ def _serialize_list_item(req: DocumentRequest, viewer: User) -> DocumentRequestL
     )
 
 
-def _serialize_detail(req: DocumentRequest, viewer: User) -> DocumentRequestDetail:
+def _serialize_detail(req: DocumentRequest, viewer: User, db: Optional[Session] = None) -> DocumentRequestDetail:
     show_internal = _is_reviewer_view(viewer, req)
     base = _serialize_list_item(req, viewer)
 
@@ -164,17 +169,47 @@ def _serialize_detail(req: DocumentRequest, viewer: User) -> DocumentRequestDeta
 
     assignments_out: list[ApprovalAssignmentOut] = []
     for a in sorted(req.approval_assignments, key=lambda x: x.stage_order):
-        decisions_out = [
-            ApprovalDecisionOut(
-                id=d.id,
-                decision=d.decision,
-                decided_by_name=d.decided_by.full_name if d.decided_by else None,
-                student_visible_remarks=d.student_visible_remarks,
-                internal_notes=d.internal_notes if show_internal else None,
-                created_at=d.created_at,
+        can_act, _ = user_can_act_on_assignment(viewer, a, req, db=db)
+        can_reassign = user_can_reassign_assignment(viewer, a, req, db=db)
+        decisions_out = []
+        for d in sorted(a.decisions, key=lambda x: x.created_at, reverse=True):
+            assigned_uid = d.assigned_user_id or a.assigned_user_id
+            assigned_uname = (
+                d.assigned_user.full_name
+                if d.assigned_user
+                else (a.assigned_user.full_name if a.assigned_user else None)
             )
-            for d in sorted(a.decisions, key=lambda x: x.created_at, reverse=True)
-        ]
+            verified_role = d.decided_by_role or (
+                get_verified_role_label(d.decided_by, d.required_role_type or a.approver_role_type)
+                if d.decided_by
+                else None
+            )
+            is_delegated = bool(d.is_delegated or a.delegated_from_user_id or d.delegation_id)
+            is_mismatched = bool(
+                d.decision in ("approved", "rejected", "changes_requested")
+                and assigned_uid
+                and d.decided_by_user_id != assigned_uid
+                and not is_delegated
+            )
+            decisions_out.append(
+                ApprovalDecisionOut(
+                    id=d.id,
+                    decision=d.decision,
+                    workflow_stage_id=d.workflow_stage_id or a.workflow_stage_id,
+                    assigned_user_id=assigned_uid,
+                    assigned_user_name=assigned_uname,
+                    required_role_type=d.required_role_type or a.approver_role_type,
+                    decided_by_user_id=d.decided_by_user_id,
+                    decided_by_name=d.decided_by.full_name if d.decided_by else None,
+                    decided_by_role=verified_role,
+                    delegation_id=d.delegation_id or a.delegation_id,
+                    is_delegated=is_delegated,
+                    is_mismatched=is_mismatched,
+                    student_visible_remarks=d.student_visible_remarks,
+                    internal_notes=d.internal_notes if show_internal else None,
+                    created_at=d.created_at,
+                )
+            )
         assignments_out.append(
             ApprovalAssignmentOut(
                 id=a.id,
@@ -183,16 +218,20 @@ def _serialize_detail(req: DocumentRequest, viewer: User) -> DocumentRequestDeta
                 stage_name=a.stage_name,
                 office_label=a.office_label,
                 approver_role_type=a.approver_role_type,
+                required_role_label=get_required_role_label(a.approver_role_type),
                 parallel_group=a.parallel_group,
                 assigned_user_id=a.assigned_user_id,
                 assigned_user_name=a.assigned_user.full_name if a.assigned_user else None,
                 delegated_from_name=a.delegated_from_user.full_name if a.delegated_from_user else None,
+                delegation_id=a.delegation_id,
                 status=a.status,
                 sla_working_days=a.sla_working_days,
                 due_at=a.due_at,
                 activated_at=a.activated_at,
                 decided_at=a.decided_at,
                 student_visible_message=a.student_visible_message,
+                can_act=can_act,
+                can_reassign=can_reassign,
                 decisions=decisions_out,
             )
         )
@@ -296,23 +335,54 @@ def list_requests(
     elif scope == "inbox":
         if not (roles & {"faculty", "department_authority", "admin"}):
             raise HTTPException(status_code=403, detail="Only faculty and officers have a review inbox.")
-        if "admin" in roles:
-            stmt = stmt.where(DocumentRequest.status.in_(["submitted", "under_review", "awaiting_approval", "resubmitted", "escalated"]))
-        else:
-            assigned_req_ids = select(ApprovalAssignment.request_id).where(
-                ApprovalAssignment.assigned_user_id == user.id,
-                ApprovalAssignment.status.in_(["pending", "in_review", "escalated"]),
-            )
-            if "department_authority" in roles and user.faculty_profile:
-                stmt = stmt.where(
-                    or_(
-                        DocumentRequest.id.in_(assigned_req_ids),
-                        (DocumentRequest.department_id == user.faculty_profile.department_id)
-                        & (DocumentRequest.status.in_(["under_review", "awaiting_approval", "escalated", "resubmitted"])),
-                    )
+        # Strictly show ONLY actionable requests assigned to this authenticated user
+        # (or actively delegated to them matching document type scope and stage order).
+        today = utcnow().date()
+        active_delegations = (
+            db.execute(
+                select(DelegationRecord).where(
+                    DelegationRecord.alternate_user_id == user.id,
+                    DelegationRecord.is_active.is_(True),
+                    DelegationRecord.start_date <= today,
+                    DelegationRecord.end_date >= today,
                 )
-            else:
-                stmt = stmt.where(DocumentRequest.id.in_(assigned_req_ids))
+            )
+            .scalars()
+            .all()
+        )
+        delegated_pairs = []
+        for delg in active_delegations:
+            if delg.delegation_permissions not in ("approve_and_review", "approve", "full"):
+                continue
+            delegated_pairs.append(delg)
+
+        candidate_req_ids = set(
+            db.execute(
+                select(ApprovalAssignment.request_id)
+                .join(DocumentRequest, DocumentRequest.id == ApprovalAssignment.request_id)
+                .where(
+                    ApprovalAssignment.assigned_user_id == user.id,
+                    ApprovalAssignment.status.in_(["pending", "in_review", "escalated"]),
+                    ApprovalAssignment.stage_order == DocumentRequest.current_stage_order,
+                )
+            ).scalars().all()
+        )
+        for delg in delegated_pairs:
+            q_del = (
+                select(ApprovalAssignment.request_id)
+                .join(DocumentRequest, DocumentRequest.id == ApprovalAssignment.request_id)
+                .where(
+                    ApprovalAssignment.assigned_user_id == delg.unavailable_user_id,
+                    ApprovalAssignment.status.in_(["pending", "in_review", "escalated"]),
+                    ApprovalAssignment.stage_order == DocumentRequest.current_stage_order,
+                )
+            )
+            doc_ids = delg.applicable_document_type_ids or []
+            if doc_ids:
+                q_del = q_del.where(DocumentRequest.document_type_id.in_(doc_ids))
+            candidate_req_ids.update(db.execute(q_del).scalars().all())
+
+        stmt = stmt.where(DocumentRequest.id.in_(candidate_req_ids)) if candidate_req_ids else stmt.where(DocumentRequest.id == "__none__")
     elif scope == "completed_reviews":
         if not (roles & {"faculty", "department_authority", "admin"}):
             raise HTTPException(status_code=403, detail="Forbidden.")
@@ -419,7 +489,7 @@ def create_request(
         submit_request(db, req, user)
 
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.get("/{request_id}", response_model=DocumentRequestDetail)
@@ -433,7 +503,7 @@ def get_request(
         raise HTTPException(status_code=404, detail="We couldn't find that request.")
     if not _user_can_view_request(user, req):
         raise HTTPException(status_code=403, detail="You don't have permission to view this request.")
-    return _serialize_detail(req, user)
+    return _serialize_detail(req, user, db)
 
 
 @router.patch("/{request_id}", response_model=DocumentRequestDetail)
@@ -479,7 +549,7 @@ def update_request(
 
     db.commit()
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.post("/{request_id}/submit", response_model=DocumentRequestDetail)
@@ -498,7 +568,7 @@ def submit_draft(
     else:
         submit_request(db, req, user)
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.post("/{request_id}/resubmit", response_model=DocumentRequestDetail)
@@ -534,7 +604,7 @@ def resubmit_request(
     req = _load_request_full(db, req.id)
     resubmit_after_correction(db, request=req, student=user, changed_field_keys=changed_keys, change_note=payload.change_note)
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.post("/{request_id}/withdraw", response_model=DocumentRequestDetail)
@@ -572,7 +642,7 @@ def withdraw_request(
     )
     db.commit()
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.post("/{request_id}/escalate", response_model=EscalationOut, status_code=status.HTTP_201_CREATED)
@@ -787,7 +857,7 @@ def decide_assignment(
         forward_to_user_id=payload.forward_to_user_id,
     )
     full = _load_request_full(db, req.id)
-    return _serialize_detail(full, user)
+    return _serialize_detail(full, user, db)
 
 
 @router.get("/{request_id}/issued-document/download")
